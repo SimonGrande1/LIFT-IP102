@@ -1,0 +1,54 @@
+# configs/method/dual_pal_g.yaml
+
+# === Text Prompt (论文: Input Layer Prompt) ===
+# coop: True        # 开启 CoOp，即文本输入端的 Prompt
+# coop_len: 4       # Prompt 长度
+# num_epochs: 50
+batch_size: 64
+# lr: 0.0005
+classifier: "CosineClassifier"
+# mda: True
+mda: True
+coop: True
+coop_csc: True     # 开启 CSC
+coop_len: 16        # IP102 建议尝试 4 或 16
+
+
+v:
+  # === Visual Prompt (论文: Deep Image Prompt) ===
+  pt: True
+  pt_layers: [0, 1, 2, 3, 4, 5, 6, 7, 8, 9, 10, 11] # 必须显式指定列表，避开 "deep" 字符串问题
+  pt_len: 32
+  
+  # === Visual Adapter ===
+  adapter: True
+  adapter_dim: 256
+  
+  # === Visual LoRA (MLP) ===
+  lora: True
+  lora_dim: 16
+  lora_loc: "mlp"   # LoRA-FC
+  
+  # === Gating ===
+  gate: True
+
+l:
+  # === Text Encoder Settings ===
+  pt: False         # <--- 关键修改：关闭层间 Prompt，防止报错且符合论文
+  
+  # === Text Adapter ===
+  adapter: True
+  adapter_dim: 256
+  
+  # === Text LoRA (MLP) ===
+  lora: True
+  lora_dim: 16
+  lora_loc: "mlp"
+  
+  # === Gating ===
+  gate: True
+
+# python main.py -d ip102 -b clip_vit_b16 -m dual num_epochs 15\
+gla: True
+gla_calib_thres: 0.1  # optional: calibration convergence threshold
+
