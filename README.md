@@ -98,6 +98,7 @@ python main.py -d places_lt -b in21k_vit_b16 -m lift+
 
 # LIFT+ on iNaturalist 2018 (using CLIP)
 python main.py -d inat2018 -b clip_vit_b16 -m lift+ num_epochs 15
+python main.py -d ip102 -b clip_vit_b16 -m lift+ num_epochs 15
 
 # LIFT+ on iNaturalist 2018 (using ImageNet-21K pre-trained ViT)
 python main.py -d inat2018 -b in21k_vit_b16 -m lift+ num_epochs 15

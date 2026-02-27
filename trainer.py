@@ -164,9 +164,9 @@ class Trainer:
         self.cls_num_list = train_dataset.cls_num_list
         self.classnames = train_dataset.classnames
 
-        self.many_classes = (torch.tensor(self.cls_num_list) > 100).nonzero().squeeze()
-        self.med_classes = ((torch.tensor(self.cls_num_list) >= 20) & (torch.tensor(self.cls_num_list) <= 100)).nonzero().squeeze()
-        self.few_classes = (torch.tensor(self.cls_num_list) < 20).nonzero().squeeze()
+        self.many_classes = (torch.tensor(self.cls_num_list) > 1000).nonzero().squeeze()
+        self.med_classes = ((torch.tensor(self.cls_num_list) >= 500) & (torch.tensor(self.cls_num_list) <= 1000)).nonzero().squeeze()
+        self.few_classes = (torch.tensor(self.cls_num_list) < 500).nonzero().squeeze()
 
         assert cfg.batch_size % cfg.accum_step == 0, "batch_size must be divisible by accum_step"
         micro_batch_size = cfg.batch_size // cfg.accum_step
@@ -216,6 +216,8 @@ class Trainer:
         print("Building tuner")
 
         if cfg.coop:
+            use_gate = getattr(cfg.l, "gate", False)
+            csc = getattr(cfg, "coop_csc", False)
             if cfg.coop_init is None:
                 ctx_len = cfg.coop_ctx_len
                 cls_pos = cfg.coop_cls_pos
@@ -237,19 +239,20 @@ class Trainer:
                     raise ValueError
                 
                 print("Add learnable context with template '{}'.".format(self.template))
-                self.model.text_encoder.add_learnable_context(ctx_loc=ctx_loc)
+                self.model.text_encoder.add_learnable_context(ctx_loc=ctx_loc, use_gate=use_gate,csc=csc,num_classes=self.num_classes)
             else:
                 if cfg.coop_init == "photo":
-                    self.template = "a photo of a {}."
+                    self.template = "A photo of  {}, a type of insect pest."
                     ctx_loc = [0, 1, 2, 3, -1]
                 else:
                     raise ValueError
 
                 print("Note: Template '{}' is used to initialize the context.".format(self.template),
                       "The context length is {}, and `ctx_len` will be deprecated.".format(len(ctx_loc)))
-                self.model.text_encoder.add_learnable_context(ctx_loc=ctx_loc, init_text=self.template)
+                self.model.text_encoder.add_learnable_context(ctx_loc=ctx_loc, init_text=self.template,csc=csc,num_classes=self.num_classes)
         else:
-            self.template = "a photo of a {}."
+            # self.template = "a photo of a {}."
+            self.template = " A photo of  {}, a type of insect pest."
             print("Use template '{}' for prompt generation.".format(self.template))
 
         for _name, _cfg in (("image_encoder", cfg.v), ("text_encoder", cfg.l)):
@@ -264,6 +267,8 @@ class Trainer:
                     return list(range(n_layers))
                 elif isinstance(layers, int):
                     return list(range(n_layers - layers, n_layers))
+                elif isinstance(layers, list):  # <--- 新增这行
+                    return layers               # <--- 直接返回列表
                 else:
                     return eval(layers)
             
@@ -281,19 +286,23 @@ class Trainer:
                 layers = parse_layers(_cfg.pt_layers)
                 prompt_len = _cfg.pt_len or 2 ** max(0, int(math.log2(self.num_classes / (len(layers)))))
                 print("Add learnable prompt with length {} to layers {}.".format(prompt_len, layers))
-                _encoder.add_learnable_prompt(layers=layers, prompt_len=prompt_len)
+                _encoder.add_learnable_prompt(layers=layers, prompt_len=prompt_len, use_gate=_cfg.gate)
             
             if _cfg.lora:
                 layers = parse_layers(_cfg.lora_layers)
                 bottle_dim = _cfg.lora_dim or 2 ** max(0, int(math.log2(self.num_classes / (len(layers) * 4))))
                 print("Add LoRA with bottle dimension {} to layers {}.".format(bottle_dim, layers))
-                _encoder.add_lora(layers=layers, bottle_dim=bottle_dim)
+                # 获取 lora_loc (attn 或 mlp) 和 use_gate
+                lora_loc = getattr(_cfg, "lora_loc", "attn")
+                print("Add LoRA ({}) with bottle dimension {}...".format(lora_loc, bottle_dim))
+                # 传入 loc 和 use_gate
+                _encoder.add_lora(layers=layers, bottle_dim=bottle_dim, loc=lora_loc, use_gate=_cfg.gate)
 
             if _cfg.adapter:
                 layers = parse_layers(_cfg.adapter_layers)
                 bottle_dim = _cfg.adapter_dim or 2 ** max(0, int(math.log2(self.num_classes / (len(layers) * 2))))
                 print("Add Adapter with bottle dimension {} to layers {}.".format(bottle_dim, layers))
-                _encoder.add_adapter(layers=layers, bottle_dim=bottle_dim)
+                _encoder.add_adapter(layers=layers, bottle_dim=bottle_dim, use_gate=_cfg.gate)
             
             if _cfg.adaptformer:
                 layers = parse_layers(_cfg.adaptformer_layers)
@@ -383,7 +392,7 @@ class Trainer:
         print(f"Tuned params: {tuned_params}")
         for name, param in self.tuner.named_parameters():
             print(f"├─{name}: {param.numel()}")
-    
+
     def build_optimizer(self):
         cfg = self.cfg
         
@@ -576,7 +585,10 @@ class Trainer:
         else:
             raise ValueError
 
-        print(f"Evaluate on the test set")
+        if getattr(cfg, "zero_shot", False):
+            print("Evaluate zero-shot model on the test set")
+        else:
+            print(f"Evaluate on the test set")
 
         evaluator = Evaluator()
 
@@ -601,7 +613,10 @@ class Trainer:
 
             evaluator.process(logit, label)
 
-        evaluator.evaluate(self.many_classes, self.med_classes, self.few_classes)
+        evaluator.evaluate(
+            self.many_classes, self.med_classes, self.few_classes,
+            classnames=self.classnames, print_per_class=True
+        )
 
     def save_model(self, directory):
         tuner_dict = self.tuner.state_dict()

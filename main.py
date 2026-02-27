@@ -91,3 +91,11 @@ if __name__ == "__main__":
                         help="modify config options using the command-line")
     args = parser.parse_args()
     main(args)
+
+    # python main.py -d ip102 -b clip_vit_b16 -m zs num_epochs 15\
+    # v.pt True v.pt_layers "[0,1,2,3,4,5,6,7,8,9,10,11]" \
+    # l.pt True \
+    # v.adapter True l.adapter True \
+    # v.lora True l.lora True \
+    # v.lora_loc mlp l.lora_loc mlp \
+    # v.gate True l.gate True

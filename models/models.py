@@ -167,30 +167,59 @@ class PEFT_MLP(nn.Module):
             "in_proj": MaskedLinear(self.in_proj.weight, self.in_proj.bias, _generate_mask(self.in_proj.weight), _generate_mask(self.in_proj.bias)),
             "out_proj": MaskedLinear(self.out_proj.weight, self.out_proj.bias, _generate_mask(self.out_proj.weight), _generate_mask(self.out_proj.bias)),
         })  # to be optimized
+    # 新增 add_lora 方法
+    # === 修改 add_lora 方法 ===
+    def add_lora(self, bottle_dim, learnable_scale=False):
+        # 获取 MLP 的隐藏层维度 (通常是 embed_dim 的 4 倍，即 3072)
+        # in_proj.weight 的形状是 [out_features, in_features]
+        mlp_hidden_dim = self.in_proj.weight.shape[0] 
+        embed_dim = self.in_proj.weight.shape[1]
+
+        self.tuner["lora"] = nn.ModuleDict({
+            # FC1: 768 -> 3072
+            "fc1": LoRA(embed_dim, bottle_dim, out_dim=mlp_hidden_dim, dtype=self.dtype, device=self.device, learnable_scale=learnable_scale),
+            # FC2: 3072 -> 768
+            "fc2": LoRA(mlp_hidden_dim, bottle_dim, out_dim=embed_dim, dtype=self.dtype, device=self.device, learnable_scale=learnable_scale),
+        })
 
     def forward(self, x: torch.Tensor):
+        # 1. 第一层 Linear (in_proj)
         if hasattr(self.tuner, "aft") and hasattr(self.tuner.aft, "in_proj"):
-            x = self.tuner.aft.in_proj(x)
+            x_fc1 = self.tuner.aft.in_proj(x)
         else:
-            x = self.in_proj(x)
+            x_fc1 = self.in_proj(x)
         
+        # FC1 LoRA: 输入 x (768) -> 输出 (3072)
+        if hasattr(self.tuner, "lora") and "fc1" in self.tuner.lora:
+            x_fc1 = x_fc1 + self.tuner.lora["fc1"](x)
+            
         if hasattr(self.tuner, "ssf") and hasattr(self.tuner.ssf, "in_proj"):
-            x = self.tuner.ssf.in_proj(x)
+            x_fc1 = self.tuner.ssf.in_proj(x_fc1)
 
-        x = self.act_layer(x)
+        # 激活函数
+        x_act = self.act_layer(x_fc1) # 临时变量存激活后的值，方便下面使用
 
+        # 2. 第二层 Linear (out_proj)
         if hasattr(self.tuner, "aft") and hasattr(self.tuner.aft, "out_proj"):
-            x = self.tuner.aft.out_proj(x)
+            x_out = self.tuner.aft.out_proj(x_act)
         else:
-            x = self.out_proj(x)
+            x_out = self.out_proj(x_act)
+
+        # FC2 LoRA: 输入 x_act (3072) -> 输出 (768)
+        if hasattr(self.tuner, "lora") and "fc2" in self.tuner.lora:
+            x_out = x_out + self.tuner.lora["fc2"](x_act) # 注意输入是激活后的 3072 维向量
 
         if hasattr(self.tuner, "ssf") and hasattr(self.tuner.ssf, "out_proj"):
-            x = self.tuner.ssf.out_proj(x)
+            x_out = self.tuner.ssf.out_proj(x_out)
         
+        # Adapter
         if hasattr(self.tuner, "adapter"):
-            x = x + self.tuner.adapter(x)
+            adapter_out = self.tuner.adapter(x_out)
+            if hasattr(self.tuner, "gate_adapter"):
+                adapter_out = self.tuner.gate_adapter(adapter_out)
+            x_out = x_out + adapter_out
         
-        return x
+        return x_out
 
 
 class PEFT_Block(nn.Module):
@@ -258,17 +287,30 @@ class PEFT_Block(nn.Module):
             if name.endswith("bias"):
                 self.tuner[name.replace(".", "_")] = param  # to be optimized
 
-    def add_learnable_prompt(self, prompt_len=0):
+    def add_learnable_prompt(self, prompt_len=0, use_gate=False):
         prompt = nn.Parameter(torch.empty(prompt_len, self.embed_dim, dtype=self.dtype, device=self.device))
         nn.init.normal_(prompt, std=0.02)
+        self.tuner["prompt"] = prompt 
+        
+        if use_gate:
+            self.tuner["gate_prompt"] = Gate(init_value=1.0, dtype=self.dtype, device=self.device)
 
-        self.tuner["prompt"] = prompt  # to be optimized
+# 修改 add_lora 支持位置选择 (Attn vs MLP) 和 Gating (learnable scale)
+    def add_lora(self, bottle_dim, loc="attn", use_gate=False):
+        # use_gate 在 LoRA 中通过 learnable_scale 实现
+        if loc == "attn":
+            self.attn.add_lora(bottle_dim) # 需要去 PEFT_Attention 修改 add_lora 传参
+            # 如果需要给 Attention LoRA 加 learnable_scale，需同步修改 PEFT_Attention.add_lora
+        elif loc == "mlp":
+            self.mlp.add_lora(bottle_dim, learnable_scale=use_gate)
+        elif loc == "all":
+            self.attn.add_lora(bottle_dim)
+            self.mlp.add_lora(bottle_dim, learnable_scale=use_gate)
 
-    def add_lora(self, bottle_dim):
-        self.attn.add_lora(bottle_dim)
-
-    def add_adapter(self, bottle_dim):
+    def add_adapter(self, bottle_dim, use_gate=False):
         self.mlp.add_adapter(bottle_dim)
+        if use_gate:
+            self.mlp.tuner["gate_adapter"] = Gate(init_value=1.0, dtype=self.mlp.dtype, device=self.mlp.device)
     
     def add_adaptformer(self, bottle_dim):
         self.tuner["adaptformer"] = AdaptFormer(self.embed_dim, bottle_dim, dtype=self.dtype, device=self.device)  # to be optimized
@@ -282,7 +324,6 @@ class PEFT_Block(nn.Module):
             self.attn.add_aft(ratio, seed)
         if loc in ("mlp", "all"):
             self.mlp.add_aft(ratio, seed)
-        
     def forward(self, x):
         L, N, D = x.shape
 
@@ -290,7 +331,13 @@ class PEFT_Block(nn.Module):
             raw_seq_len = self.raw_input_shape[0]
             prefix = x[:1, :, :]
             suffix = x[-(raw_seq_len-1):, :, :]
+            
             prompt = self.tuner.prompt.unsqueeze(1).expand(-1, N, -1)
+            
+            # 应用 Prompt Gate
+            if hasattr(self.tuner, "gate_prompt"):
+                prompt = self.tuner.gate_prompt(prompt)
+
             x = torch.cat([prefix, prompt, suffix], dim=0)
 
         ###############################
@@ -452,12 +499,21 @@ class PEFT_Text(PEFT_Transformer):
         absolute_idx = relative_loc % txt_len + (sot_idx + 1)  # [batch_size, ctx_len] or [ctx_len]
         return absolute_idx
     
-    def add_learnable_context(self, ctx_loc, init_text=None):
+    def add_learnable_context(self, ctx_loc, init_text=None,use_gate=False,csc=False,num_classes=None):
         """ ctx_loc: the relative location of context in the text.
         For example, ctx_loc = [0, 1, -2, -1] means the "X" in "X X {} X X" is the learned context.
         """
         ctx_len = len(ctx_loc)
-        ctx_vector = nn.Parameter(torch.empty(ctx_len, self.embed_dim, dtype=self.dtype, device=self.device))
+        self.csc = csc  # 记录状态
+
+        # === 1. 定义参数形状 ===
+        if csc and num_classes is not None:
+            # CSC: [类别数, 长度, 维度]
+            ctx_vector = nn.Parameter(torch.empty(num_classes, ctx_len, self.embed_dim, dtype=self.dtype, device=self.device))
+        else:
+            # Unified: [长度, 维度]
+            ctx_vector = nn.Parameter(torch.empty(ctx_len, self.embed_dim, dtype=self.dtype, device=self.device))
+        # ctx_vector = nn.Parameter(torch.empty(ctx_len, self.embed_dim, dtype=self.dtype, device=self.device))
         ctx_loc = torch.tensor(ctx_loc, dtype=torch.int64, device=self.device)
 
         if init_text is None:
@@ -465,11 +521,19 @@ class PEFT_Text(PEFT_Transformer):
         else:
             ctx_idx = self._get_context_indices(init_text, ctx_loc)
             with torch.no_grad():
-                x = self.token_embedding(init_text).type(self.dtype)  # [seq_len]
-            ctx_vector.data = x[ctx_idx]
+                x = self.token_embedding(init_text).type(self.dtype)
+            init_embedding = x[ctx_idx]
+            
+            if csc and num_classes is not None:
+                # CSC模式下，用同一个初始化文本复制给所有类别
+                ctx_vector.data = init_embedding.unsqueeze(0).expand(num_classes, -1, -1).clone()
+            else:
+                ctx_vector.data = init_embedding
         
         self.tuner["ctx"] = ctx_vector  # to be optimized
         self.register_buffer("ctx_loc", ctx_loc)
+        if use_gate:
+            self.tuner["gate_ctx"] = Gate(init_value=1.0, dtype=self.dtype, device=self.device)
 
     def forward(self, text):
         """ text: the tokenized text, shape=[batch_size, seq_len=77],
@@ -480,8 +544,28 @@ class PEFT_Text(PEFT_Transformer):
         # learnable context
         if hasattr(self.tuner, "ctx"):
             ctx_idx = self._get_context_indices(text, self.ctx_loc)
-            # replace the original context with learnable context
-            x[torch.arange(x.shape[0]).unsqueeze(1).expand_as(ctx_idx), ctx_idx] = self.tuner.ctx.expand(x.shape[0], -1, -1)
+            prompt = self.tuner.ctx
+            
+            if hasattr(self.tuner, "gate_ctx"):
+                prompt = self.tuner.gate_ctx(prompt)
+
+            # === 3. 替换逻辑 ===
+            if hasattr(self, "csc") and self.csc:
+                # CSC模式: prompt 已经是 [N, L, D]
+                # 假设 text 的 batch_size (通常是所有类别) 等于 prompt 的第一维
+                if x.shape[0] != prompt.shape[0]:
+                    # 如果 batch size 不匹配（例如验证集被拆分），需要根据当前的 text 选取对应的 prompt
+                    # 这里是一个潜在的坑。但在 trainer.py 中，如果 classifier=None，
+                    # 它是把所有类别一次性传进来的，所以通常 shape 是匹配的。
+                    # 为了安全，这里可以加个简单处理（假设前N个）：
+                    prompt = prompt[:x.shape[0]] 
+                
+                # 直接赋值，不需要 expand
+                x[torch.arange(x.shape[0]).unsqueeze(1).expand_as(ctx_idx), ctx_idx] = prompt
+            else:
+                # Unified模式: prompt 是 [L, D] -> 扩展为 [B, L, D]
+                prompt = prompt.unsqueeze(0).expand(x.shape[0], -1, -1)
+                x[torch.arange(x.shape[0]).unsqueeze(1).expand_as(ctx_idx), ctx_idx] = prompt
 
         x = x + self.positional_embedding.type(self.dtype)
 

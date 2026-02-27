@@ -17,7 +17,7 @@ _C.prec_train = "amp"  # Model precision during training. "fp16" / "fp32" / "amp
 _C.prec_test = "fp16"  # Model precision during test. "fp16" / "fp32".
 
 _C.num_epochs = 5
-_C.batch_size = 128
+_C.batch_size = 32
 _C.accum_step = 1  # Gradient accumulation step. Must be a divisor of batch_size.
 _C.lr = 0.02
 _C.weight_decay = 5e-4
@@ -33,6 +33,8 @@ _C.zero_shot = False  # Zero-shot CLIP.
 _C.coop = False  # context optimization.
 _C.coop_init = None  # None (random) / "photo".
 _C.coop_ctx_len = 4  # Length of learnable contexts.
+_C.coop_len = 4       # Prompt 长度
+_C.coop_csc = False  # Class-Specific Context (CSC) 开关
 _C.coop_cls_pos = "end"  # Position of class names in the prompts. "front" / "middle" / "end".
 _C.proj_tuning = False  # Fine-tuning the image and text projections.
 _C.clip_adapter = False  # Add CLIP adapters.
@@ -65,6 +67,8 @@ _C.v.aft_layers = None  # None (all layers) / int (the last k layers) / expressi
 _C.v.aft_ratio = None  # Fine-tuning ratio.
 _C.v.aft_loc = "all"  # Location of arbitrary fine-tuning parameters. "attn" / "mlp" / "all".
 _C.v.aft_seed = 0  # Manual seed for generating mask.
+_C.v.lora_loc = "attn"  # 新增: "attn" (默认) 或 "mlp" (论文中的 LoRA-FC)
+_C.v.gate = False       # 新增: 是否开启 Gating 机制 (Dual-(PAL)G 中的 G)
 
 _C.l = CN()
 _C.l.fft = False
@@ -90,6 +94,8 @@ _C.l.aft_layers = None
 _C.l.aft_ratio = None
 _C.l.aft_loc = "all"
 _C.l.aft_seed = 0
+_C.l.lora_loc = "attn"  # 文本端同样支持
+_C.l.gate = False
 
 _C.test_only = False  # Load model and test.
 _C.model_dir = None  # Directory to save the model checkpoint.

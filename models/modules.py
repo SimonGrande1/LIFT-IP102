@@ -22,14 +22,20 @@ class NonHalfLayerNorm(nn.LayerNorm):
         return super().forward(input.type(torch.float32)).type(input.dtype)
 
 
+# 1. 修改 LoRA 类，增加 learnable_scale 参数
 class LoRA(nn.Module):
-    def __init__(self, in_dim, bottle_dim, out_dim=None, dtype=None, device=None):
+    def __init__(self, in_dim, bottle_dim, out_dim=None, dtype=None, device=None, learnable_scale=False):
         super().__init__()
         out_dim = in_dim if out_dim is None else out_dim
 
         self.down = nn.Parameter(torch.zeros(in_dim, bottle_dim, dtype=dtype, device=device))
         self.up = nn.Parameter(torch.zeros(bottle_dim, out_dim, dtype=dtype, device=device))
-        self.scale = 1.0 / bottle_dim
+        
+        # 论文提到: "simply making the scaling factor learnable... thereby achieving gating"
+        if learnable_scale:
+            self.scale = nn.Parameter(torch.tensor(1.0 / bottle_dim, dtype=dtype, device=device))
+        else:
+            self.scale = 1.0 / bottle_dim
         
         nn.init.kaiming_uniform_(self.down, a=math.sqrt(5))
         nn.init.zeros_(self.up)
@@ -37,8 +43,19 @@ class LoRA(nn.Module):
     def forward(self, x):
         x = x @ self.down
         x = x @ self.up
-        x = x * self.scale
+        x = x * self.scale # 这里的 scale 可能是可学习的参数
         return x
+
+# 2. 新增 Gate 类 (用于 Prompt 和 Adapter)
+class Gate(nn.Module):
+    def __init__(self, init_value=1.0, dtype=None, device=None):
+        super().__init__()
+        # 论文中提到 gate function g 在 (0,1) 之间，通常可以用 sigmoid 实现，
+        # 或者直接使用一个可学习的标量。为了简化并保持梯度流动，这里使用可学习标量。
+        self.gate = nn.Parameter(torch.tensor(init_value, dtype=dtype, device=device))
+
+    def forward(self, x):
+        return self.gate * x
 
 
 class Adapter(nn.Module):
